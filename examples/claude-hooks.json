@@ -1,0 +1,88 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude SessionStart'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude UserPromptSubmit'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude PostToolUse'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude PostToolUseFailure'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude PostCompact'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude Stop'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -B -I \"$LANEMSG_HOOK\" hook --engine claude StopFailure'",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

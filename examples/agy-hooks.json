@@ -1,0 +1,25 @@
+{
+  "lanemsg": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || { printf \"{}\\n\"; exit 0; }; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -I \"$LANEMSG_HOOK\" hook SessionStart'",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || { printf \"{}\\n\"; exit 0; }; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -I \"$LANEMSG_HOOK\" hook PreInvocation'",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || { printf \"%s\\n\" \"{\\\"decision\\\":\\\"stop\\\"}\"; exit 0; }; exec \"${LANEMSG_PYTHON:-/data2/jjyeung/envs/miniforge3/bin/python}\" -I \"$LANEMSG_HOOK\" hook Stop'",
+        "timeout": 30
+      }
+    ]
+  }
+}

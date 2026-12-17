@@ -30,13 +30,18 @@ CODEX_ID = "01a1155a-bea1-7b21-ae0e-3fb92b820cf5"
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     for key in ("LANEMSG_DIR", "LANEMSG_ATTEMPT", "LANEMSG_ENGINE", "LANEMSG_HOOK", "LANEMSG_PYTHON",
-                "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+                "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX_NETWORK_DISABLED",
+                "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
+                "LANEMSG_COALESCE_S", "LANEMSG_COALESCE_DIR", "LANEMSG_AGY_RELAY_DIR"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(lanemsg, "COALESCE_S", 0.0)
     (tmp_path / "no_claude").mkdir()
     monkeypatch.setenv("LANEMSG_RUNS_ROOT", str(tmp_path / "runs"))
     monkeypatch.setenv("LANEMSG_REGISTRY", str(tmp_path / "registry"))
     monkeypatch.setenv("LANEMSG_CLAUDE_SESSIONS", str(tmp_path / "no_claude"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("LANEMSG_COALESCE_DIR", str(tmp_path / "coalesce"))
+    monkeypatch.setenv("LANEMSG_AGY_RELAY_DIR", str(tmp_path / "agy_relay"))
 
 
 @pytest.fixture
@@ -178,7 +183,7 @@ def test_messages_reach_a_new_session_with_identity_and_commands(lane, monkeypat
     assert "use split B" in text and "what is 2+2?" in text
     assert " reply " in text and " ack " in text and "ask --wait" in text
     assert names(mailbox, "inbox", "new") == []
-    assert len(names(mailbox, "inbox", "cur")) == 2
+    assert len(names(mailbox, "inbox", "cur")) == 1 and len(names(mailbox, "inbox", "done")) == 1
     assert mailbox.session_for(1) == "sess-A"
 
 
@@ -342,7 +347,7 @@ def test_answered_questions_and_acks_on_questions_are_refused(lane, monkeypatch,
 
 def test_codex_lanes_read_messages_with_the_inbox_command(lane, monkeypatch, capsys):
     mailbox = lane()
-    cli(capsys, "send", "alpha", "please rebase")
+    cli(capsys, "send", "--ack", "alpha", "please rebase")
     as_lane(monkeypatch, mailbox, engine="codex")
     out = cli(capsys, "inbox")[1]
     assert "please rebase" in out
@@ -911,3 +916,323 @@ def test_websocket_frames_round_trip_at_every_length_encoding():
             sender.start()
             assert lanemsg.websocket_receive(stream) == "é" * size
             sender.join()
+
+
+# Codex lanes: per-launch hooks, sandbox request relay, subagent isolation.
+
+FAKE_APP_SERVER = r'''#!{python}
+import json, os, sys
+args = sys.argv[1:]
+if args[-1:] != ["app-server"]:
+    sys.exit(3)
+log = os.environ["FAKE_CODEX_LOG"]
+events = [value.split("=", 1)[0].split(".", 1)[1] for flag, value in zip(args, args[1:]) if flag == "-c"]
+trusted = os.path.exists(log + ".trusted")
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, result = request["method"], {{}}
+    if method == "hooks/list":
+        snake = {{"SessionStart": "session_start", "UserPromptSubmit": "user_prompt_submit",
+                 "PostToolUse": "post_tool_use", "Stop": "stop"}}
+        result = {{"data": [{{"cwd": request["params"]["cwds"][0], "hooks": [
+            {{"key": "/home/u/.codex/hooks.json:pre_tool_use:0:0", "source": "user", "command": "rm_guard",
+             "currentHash": "sha256:other", "trustStatus": "trusted"}}] + [
+            {{"key": f"/<session-flags>/config.toml:{{snake[event]}}:0:0", "source": "sessionFlags",
+             "command": "sh -c 'test -n \"$LANEMSG_HOOK\" || exit 0'", "currentHash": f"sha256:{{event}}",
+             "trustStatus": "trusted" if trusted else "untrusted"}} for event in events]}}]}}
+    elif method == "config/batchWrite":
+        open(log + ".trusted", "w").write(json.dumps(request["params"]))
+    with open(log, "a") as stream:
+        stream.write(json.dumps([method, request.get("params")]) + "\n")
+    print(json.dumps({{"id": request["id"], "result": result}}), flush=True)
+'''
+
+
+@pytest.fixture
+def fake_codex_cli(tmp_path, monkeypatch):
+    """A `codex` executable whose `app-server` speaks the stdio JSON-RPC that lanemsg uses to trust its hooks."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "codex"
+    executable.write_text(FAKE_APP_SERVER.format(python=sys.executable))
+    executable.chmod(0o755)
+    log = tmp_path / "codex_calls.jsonl"
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(lanemsg, "DATA_ROOT", tmp_path / "data_root")
+    (tmp_path / "data_root").mkdir()
+    Path(os.environ["CODEX_HOME"]).mkdir(parents=True, exist_ok=True)
+    return {"path": str(executable), "log": log}
+
+
+def no_delivery(monkeypatch):
+    started = []
+    monkeypatch.setattr(lanemsg, "start_delivery", lambda mailbox, message_id=None, flush=False:
+                        started.append(message_id) or "delivery started")
+    return started
+
+
+def bash(output):
+    return {"tool_name": "Bash", "tool_input": {"command": "lanemsg ..."}, "tool_response": output}
+
+
+def test_codex_hook_flags_parse_as_toml_and_do_nothing_outside_lanes():
+    tomllib = pytest.importorskip("tomllib")
+    flags = lanemsg.codex_hook_flags()
+    assert flags[::2] == ["-c"] * len(lanemsg.CODEX_HOOK_EVENTS)
+    events = {}
+    for value in flags[1::2]:
+        key, _, toml_value = value.partition("=")
+        events[key] = tomllib.loads(f"v = {toml_value}")["v"]
+    assert set(events) == {f"hooks.{event}" for event in lanemsg.CODEX_HOOK_EVENTS}
+    for key, groups in events.items():
+        handler, = groups[0]["hooks"]
+        assert groups[0]["matcher"] == "" and handler["type"] == "command" and handler["timeout"] == 30
+        assert ("additionalContextLimit" in handler) == (key != "hooks.Stop")
+        env = {name: value for name, value in os.environ.items() if not name.startswith("LANEMSG_")}
+        result = subprocess.run(handler["command"], shell=True, input="{}", capture_output=True, text=True, env=env)
+        assert result.returncode == 0 and result.stdout == ""
+
+
+def test_codex_subagent_tool_calls_never_take_the_lanes_messages(lane, monkeypatch, capsys):
+    mailbox = lane()
+    cli(capsys, "send", "--ack", "alpha", "switch to split B")
+    as_lane(monkeypatch, mailbox, engine="codex")
+    assert "You are lane" in context(hook("SessionStart", source="startup"))
+    assert names(mailbox, "inbox", "cur")
+    cli(capsys, "--orchestrator", "send", "alpha", "and use seed 3")
+    assert hook("PostToolUse", agent_id="sub-1", **bash("ok")) is None
+    assert len(names(mailbox, "inbox", "new")) == 1
+    assert "and use seed 3" in context(hook("PostToolUse", **bash("ok")))
+    assert names(mailbox, "inbox", "new") == []
+
+
+def test_codex_identity_teaches_ask_then_wait_and_no_polling(lane, monkeypatch):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    text = context(hook("SessionStart", source="startup"))
+    assert "lanemsg" in text and " wait " in text and "ask --wait" not in text and "between work steps" not in text
+
+
+def test_codex_compaction_shows_every_open_message_again(lane, monkeypatch, capsys):
+    mailbox = lane()
+    cli(capsys, "ask", "alpha", "which split?")
+    as_lane(monkeypatch, mailbox, engine="codex")
+    assert "which split?" in context(hook("SessionStart", source="startup"))
+    assert "which split?" in context(hook("SessionStart", source="compact"))
+    assert "which split?" not in context(hook("SessionStart", source="resume"))
+
+
+def test_sandboxed_codex_lane_commands_become_requests_the_hook_runs_once(lane, monkeypatch, capsys):
+    started = no_delivery(monkeypatch)
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    hook("SessionStart", source="startup")
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    code, out, _ = cli(capsys, "ask", "--wait", "--", "--may I use 8 GPUs?")
+    assert code == 0 and lanemsg.REQUEST_TAG in out.splitlines()[-1] and "lanemsg" in out and " wait" in out
+    assert names(mailbox, "outbox", "new") == []
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED")
+    result = context(hook("PostToolUse", **bash("noise before\n" + out + "\n")))
+    assert "ran outside the sandbox" in result and "sent ask" in result
+    question, = [message for _, message in mailbox.list("outbox")]
+    assert question["body"] == "--may I use 8 GPUs?" and question["kind"] == "ask" and started == [question["id"]]
+    assert hook("PostToolUse", **bash(out)) is None
+    assert len(mailbox.list("outbox")) == 1
+
+
+def test_requests_for_another_lane_or_attempt_are_ignored(lane, monkeypatch, capsys):
+    no_delivery(monkeypatch)
+    alpha, beta = lane("alpha"), lane("beta")
+    as_lane(monkeypatch, alpha, attempt=2, engine="codex")
+    hook("SessionStart", source="startup")
+    forged = [lanemsg.proxy_request(beta, 2, ["send", "--", "hi"]), lanemsg.proxy_request(alpha, 1, ["send", "--", "hi"]),
+              lanemsg.proxy_request(alpha, 2, ["register", "evil"])]
+    result = hook("PostToolUse", **bash("\n".join(forged)))
+    assert alpha.list("outbox") == [] and beta.list("outbox") == []
+    assert result is not None and "refused a request for `register`" in context(result)
+
+
+def test_requests_in_structured_tool_output_are_found(lane, monkeypatch):
+    no_delivery(monkeypatch)
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    hook("SessionStart", source="startup")
+    request = lanemsg.proxy_request(mailbox, 1, ["send", "--now", "--", "done: 3 files"])
+    assert "sent note" in context(hook("PostToolUse", **bash({"output": f"x\n{request}\n", "exit_code": 0})))
+    assert [message["body"] for _, message in mailbox.list("outbox")] == ["done: 3 files"]
+
+
+def test_sandboxed_messages_have_a_length_limit(lane, monkeypatch, capsys):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    code, _, err = cli(capsys, "send", "x" * lanemsg.REQUEST_LIMIT)
+    assert code == 1 and "too long" in err
+
+
+def test_sandboxed_wait_reads_the_answer_and_the_hook_records_it(lane, monkeypatch, capsys):
+    no_delivery(monkeypatch)
+    monkeypatch.setattr(lanemsg, "WAIT_POLL_S", 0.05)
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    hook("SessionStart", source="startup")
+    assert cli(capsys, "ask", "which seed?")[0] == 0
+    question, = [message["id"] for _, message in mailbox.list("outbox")]
+    as_orchestrator(monkeypatch)
+    assert cli(capsys, "reply", question, "seed 7")[0] == 0
+    as_lane(monkeypatch, mailbox, engine="codex")
+    monkeypatch.setenv("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+    code, out, _ = cli(capsys, "wait", "--timeout", "5")
+    assert code == 0 and "seed 7" in out and lanemsg.REQUEST_TAG in out.splitlines()[-1]
+    assert len(names(mailbox, "inbox", "new")) == 1 and not (mailbox.path / "waiting" / question).exists()
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED")
+    result = context(hook("PostToolUse", **bash(out)))
+    assert f"recorded the answer to {question}" in result and "New message" not in result
+    assert names(mailbox, "inbox", "new") == []
+
+
+def test_wait_without_an_open_question_fails_clearly(lane, monkeypatch, capsys):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    code, _, err = cli(capsys, "wait", "--timeout", "1")
+    assert code == 1 and "no open question" in err
+
+
+def test_codex_stop_asks_the_lane_to_repeat_its_final_report(lane, monkeypatch, capsys):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="codex")
+    hook("SessionStart", source="startup")
+    cli(capsys, "--orchestrator", "send", "alpha", "also report the seed")
+    decision = hook("Stop", stop_hook_active=False)
+    assert decision["decision"] == "block" and "repeating your final report" in decision["reason"]
+    assert "also report the seed" in decision["reason"]
+
+
+def test_run_gives_codex_lanes_their_hooks_and_trusts_them_once(lane, monkeypatch, capsys, fake_codex_cli):
+    mailbox = lane()
+    launched = []
+    monkeypatch.setattr(lanemsg.os, "execve", lambda path, argv, env: launched.append((argv, env)))
+    assert cli(capsys, "run", "alpha", "--", "codex", "exec", "-s", "read-only", "do it")[0] == 0
+    argv, env = launched[-1]
+    flags = lanemsg.codex_hook_flags()
+    assert argv == ["codex", "exec", *flags, "-s", "read-only", "do it"] and env["LANEMSG_ENGINE"] == "codex"
+    calls = [json.loads(line) for line in fake_codex_cli["log"].read_text().splitlines()]
+    assert [method for method, _ in calls] == ["initialize", "hooks/list", "config/batchWrite"]
+    edit, = calls[-1][1]["edits"]
+    assert edit["keyPath"] == "hooks.state" and edit["mergeStrategy"] == "upsert"
+    assert edit["value"] == {f"/<session-flags>/config.toml:{snake}:0:0": {"trusted_hash": f"sha256:{event}"}
+                             for event, snake in zip(lanemsg.CODEX_HOOK_EVENTS,
+                                                     ("session_start", "user_prompt_submit", "post_tool_use", "stop"))}
+    Path(os.environ["CODEX_HOME"], "config.toml").write_text("".join(
+        f'[hooks.state."{key}"]\ntrusted_hash = "{value["trusted_hash"]}"\n' for key, value in edit["value"].items()))
+    assert cli(capsys, "run", "alpha", "--", "codex", "-m", "x", "--search")[0] == 0
+    assert launched[-1][0] == ["codex", *flags, "-m", "x", "--search"]
+    assert len(fake_codex_cli["log"].read_text().splitlines()) == 3
+    assert cli(capsys, "run", "alpha", "--", "devin", "-p", "x")[0] in (0, 1)
+
+
+def test_run_launches_codex_even_when_trust_fails(lane, monkeypatch, capsys, fake_codex_cli):
+    lane()
+    launched = []
+    monkeypatch.setattr(lanemsg.os, "execve", lambda path, argv, env: launched.append(argv))
+    monkeypatch.setattr(lanemsg, "trust_codex_hooks", lambda codex, flags: (_ for _ in ()).throw(OSError("boom")))
+    code, _, err = cli(capsys, "run", "alpha", "--", "codex", "exec", "x")
+    assert code == 0 and "could not trust" in err and "install-hooks --codex" in err and launched
+
+
+def test_cursor_hooks_example_matches_install():
+    assert json.loads((REPO / "examples" / "cursor-hooks.json").read_text()) == \
+        {"version": 1, "hooks": lanemsg.cursor_hooks_config()}
+
+
+def test_install_hooks_merges_into_the_cursor_user_config(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    guard = {"command": "python3 /tmp/rm_guard.py", "matcher": "Delete", "timeout": 5}
+    path.write_text(json.dumps({"version": 1, "hooks": {"preToolUse": [guard]}}))
+    path.chmod(0o600)
+    for _ in range(2):
+        assert lanemsg.main(["install-hooks", "--cursor"]) == 0
+    config = json.loads(path.read_text())
+    assert config["version"] == 1 and path.stat().st_mode & 0o777 == 0o600
+    assert config["hooks"]["preToolUse"] == [guard]
+    assert config["hooks"]["stop"] == lanemsg.cursor_hooks_config()["stop"]
+    assert {event: entries for event, entries in config["hooks"].items() if event != "preToolUse"} == \
+        lanemsg.cursor_hooks_config()
+    command = config["hooks"]["postToolUse"][0]["command"]
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LANEMSG_")}
+    result = subprocess.run(command, shell=True, input='{"conversation_id": "x"}', capture_output=True, text=True,
+                            env=env)
+    assert result.returncode == 0 and result.stdout == ""
+    project = tmp_path / "project"
+    assert lanemsg.main(["install-hooks", "--cursor", str(project)]) == 0
+    assert json.loads((project / ".cursor" / "hooks.json").read_text())["hooks"] == lanemsg.cursor_hooks_config()
+    assert lanemsg.main(["install-hooks", "--cursor", "--codex"]) == 1
+
+
+def test_cursor_lane_delivers_on_the_next_prompt_and_follows_up_on_stop(lane, monkeypatch, capsys):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox, engine="cursor")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversation_id": "conv-1", "session_id": "other"})))
+    assert lanemsg.hook_main("SessionStart") == 0
+    started = json.loads(capsys.readouterr().out)
+    assert "You are lane `r1/ctrl/alpha`" in started["additional_context"] and "hookSpecificOutput" not in started
+    assert mailbox.session_for(1) == "conv-1"
+    cli(capsys, "--orchestrator", "send", "alpha", "use split B")
+    as_lane(monkeypatch, mailbox, engine="cursor")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversation_id": "conv-1"})))
+    assert lanemsg.hook_main("UserPromptSubmit") == 0
+    delivered = json.loads(capsys.readouterr().out)
+    assert "use split B" in delivered["additional_context"] and "You are lane" in delivered["additional_context"]
+    assert names(mailbox, "inbox", "new") == []
+    assert hook("PostToolUse", conversation_id="conv-1", tool_name="Shell") is None
+    cli(capsys, "--orchestrator", "ask", "alpha", "ready to merge?")
+    as_lane(monkeypatch, mailbox, engine="cursor")
+    assert hook("PostToolUse", conversation_id="conv-sub", subagent_id="sub-1", tool_name="Shell") is None
+    assert len(names(mailbox, "inbox", "new")) == 1
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversation_id": "conv-1", "status": "aborted"})))
+    assert lanemsg.hook_main("Stop") == 0 and capsys.readouterr().out == ""
+    assert len(names(mailbox, "inbox", "new")) == 1
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversation_id": "conv-1", "status": "completed"})))
+    assert lanemsg.hook_main("Stop") == 0
+    followed = json.loads(capsys.readouterr().out)
+    assert "ready to merge?" in followed["followup_message"] and "decision" not in followed
+
+
+def test_a_devin_hook_still_prints_devin_output(lane, monkeypatch, capsys):
+    mailbox = lane()
+    as_lane(monkeypatch, mailbox)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-A"})))
+    assert lanemsg.hook_main("SessionStart") == 0
+    output = json.loads(capsys.readouterr().out)
+    assert "You are lane" in output["hookSpecificOutput"]["additionalContext"]
+
+
+def test_agent_is_a_cursor_lane_only_when_it_is_cursor_agent(tmp_path, monkeypatch, capsys, lane):
+    lane()
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    target = bindir / "cursor-agent"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    target.chmod(0o755)
+    (bindir / "agent").symlink_to(target)
+    other = bindir / "other-agent"
+    other.write_text("#!/bin/sh\nexit 0\n")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    launched = []
+    monkeypatch.setattr(lanemsg.os, "execve", lambda path, argv, env: launched.append((argv, env)))
+    code, _, err = cli(capsys, "run", "alpha", "--", "agent", "-p", "hi")
+    assert code == 0 and launched[-1][1]["LANEMSG_ENGINE"] == "cursor" and "install-hooks --cursor" in err
+    assert lanemsg.main(["install-hooks", "--cursor"]) == 0
+    assert cli(capsys, "run", "alpha", "--", "agent", "-p", "hi")[2] == ""
+    assert launched[-1][1]["LANEMSG_ENGINE"] == "cursor"
+    assert cli(capsys, "run", "alpha", "--", "other-agent", "-p", "hi")[0] == 0
+    assert launched[-1][1]["LANEMSG_ENGINE"] == "devin"

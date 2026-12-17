@@ -1,11 +1,11 @@
 # claude-devin-chat
 
-Two-way chat between an orchestrator, which is a Claude Code or Codex session, and Devin CLI sessions doing
-delegated work (**lanes**). The orchestrator sends notes and questions to a lane while it works; the lane sends
+Two-way chat between an orchestrator (Claude Code, Codex, or Antigravity `agy`) and Devin, Codex, Cursor, Claude Code, or
+cross-node `agy` CLI sessions doing delegated work (**lanes**). The orchestrator sends notes and questions to a lane while it works; the lane sends
 notes, questions and answers back, and they arrive as user messages in the session that launched the lane.
 
 Everything is one dependency-free Python script, [`lanemsg.py`](lanemsg.py): a CLI for both sides plus the
-handler for Devin's lifecycle hooks. Codex lanes are supported by polling. The defaults fit the Trinity
+handler for Devin's and Codex's lifecycle hooks. The defaults fit the Trinity
 cluster: the script runs `/data2/jjyeung/envs/miniforge3/bin/python`, and the lane registry and lane folders
 live under `/data2/jjyeung/lanemsg`.
 
@@ -24,6 +24,9 @@ live under `/data2/jjyeung/lanemsg`.
   to whoever launched the lane, on the host where that session runs:
   - a Claude Code session through its local messaging socket (`messagingSocketPath` in
     `~/.claude/sessions/<pid>.json`);
+  - an Antigravity (`agy`) session through a per-session `0600` local Unix-socket relay under
+    `/tmp/agy-lanemsg-<uid>/`, spawned automatically with in-memory LS credentials and forwarding via
+    `agentapi send-message` (no secrets are written to disk or argv);
   - a Codex session through the host's Codex app-server daemon. The thread that registered or launched the
     lane, a subagent or the main session, gets each message steered into its running turn, and an answer goes
     first to the thread that asked the question. When that thread runs no turn, the main session gets the
@@ -65,16 +68,23 @@ live under `/data2/jjyeung/lanemsg`.
 git clone https://github.com/jacobyeung/claude-devin-chat.git /data2/jjyeung/claude-devin-chat
 ln -s /data2/jjyeung/claude-devin-chat/lanemsg.py ~/.local/bin/lanemsg
 lanemsg install-hooks                    # every project, via ~/.config/devin/config.json
+lanemsg install-hooks --claude           # Claude Code (and gemini-agent / nv_agent.sh), via ~/.claude/settings.json
+lanemsg install-hooks --cursor           # Cursor CLI, via ~/.cursor/hooks.json
+lanemsg install-hooks --agy              # Antigravity (agy), via ~/.gemini/config/hooks.json
 ln -s /data2/jjyeung/claude-devin-chat/skills/lanemsg ~/.codex/skills/lanemsg
 ln -s /data2/jjyeung/claude-devin-chat/skills/lanemsg ~/.claude/skills/lanemsg
+ln -s /data2/jjyeung/claude-devin-chat/skills/lanemsg ~/.cursor/skills/lanemsg
+ln -s /data2/jjyeung/claude-devin-chat/skills/lanemsg ~/.gemini/config/skills/lanemsg
 ```
 
 `lanemsg install-hooks` merges the hooks into the user's Devin config and keeps the other settings and hooks
 there; `lanemsg install-hooks /path/to/project` writes them to `<project>/.devin/hooks.v1.json` instead, and
 the result is [`examples/hooks.v1.json`](examples/hooks.v1.json). Install them in one place only, because
 hooks in both places run twice. Running either command again changes nothing. Inside Devin, `/hooks` lists the
-loaded hooks. The [`lanemsg` skill](skills/lanemsg/SKILL.md) tells Codex and Claude Code orchestrators how to
-use the tool, so new sessions find it without a briefing.
+loaded hooks. `lanemsg install-hooks --cursor` merges the same no-op-unless-a-lane commands into
+`~/.cursor/hooks.json` and keeps the other Cursor hooks; the result on an empty file is
+[`examples/cursor-hooks.json`](examples/cursor-hooks.json). The [`lanemsg` skill](skills/lanemsg/SKILL.md) tells
+Codex, Claude Code, and Cursor orchestrators how to use the tool, so new sessions find it without a briefing.
 
 ## Quick start
 
@@ -100,7 +110,7 @@ use the tool, so new sessions find it without a briefing.
 3. **Chat.** From the orchestrator's session:
 
    ```bash
-   lanemsg send <lane> "use split B"     # a note; the lane acks it when handled
+   lanemsg send [--ack] <lane> "use split B"  # a note (auto-closes on read unless --ack)
    lanemsg ask <lane> "ready to merge?"  # a question; the lane must reply
    lanemsg reply <id> "yes"              # answer a question from a lane
    lanemsg inbox                         # messages from lanes, including any that could not be pushed
@@ -191,8 +201,79 @@ To supervise lanes automatically, a launcher imports `lanemsg` and:
 exists, and otherwise uses `lanes.<name>.status` from `<run root>/_controller/STATE.json` if a launcher writes
 one (`running`, `parked` and `waiting` get delivery hints).
 
-Codex lanes have no hooks. Launch them with `lanemsg run <lane> -- codex ...` and tell them in their prompt to
-run `lanemsg inbox` between work steps; it delivers new messages and lists open ones.
+## Codex lanes
+
+Launch a Codex lane with `lanemsg run <lane> -- codex exec ...` (or `-- codex ...` for the TUI). It then gets the
+same push delivery as a Devin lane:
+
+- **Hooks for that process only.** `run` passes lanemsg's `SessionStart`, `UserPromptSubmit`, `PostToolUse` and
+  `Stop` hooks as `-c hooks.<Event>=...` overrides, placed after `exec` when there is one. No other Codex session
+  runs them, and `~/.codex/hooks.json` stays untouched.
+- **Trust.** Codex skips hooks it has not trusted. The first launch trusts exactly these four definitions through
+  Codex's own config writer (`codex app-server`: `hooks/list`, then `config/batchWrite` into `hooks.state` of
+  `~/.codex/config.toml`), as `/hooks` does; later launches only check that the hashes are still there.
+  `lanemsg install-hooks --codex` does the same by hand. If trusting fails, `run` warns and launches anyway.
+- **Subagents.** Codex reports subagents' tool calls under the lane's session with an `agent_id`; the hooks never
+  deliver into a subagent, so the orchestrator's messages always reach the lane's main thread.
+- **Sandbox.** Codex's sandbox keeps a lane's own commands from writing the mailbox or opening sockets. Inside a
+  sandboxed Codex lane, `send`, `ask`, `reply` and `ack` print one `[lanemsg-request] {...}` line instead; the
+  `PostToolUse` hook, which runs outside the sandbox, carries it out once the command finishes (each request once,
+  only for this lane and attempt) and puts the result in the lane's context. Such messages are limited to about
+  3,000 characters. A Codex lane that cannot continue without an answer runs `lanemsg ask "<question>"`, then
+  `lanemsg wait`, which blocks until the reply arrives. `wait` reads the answer without writing anything, and the
+  hook records it as read.
+- **Final message.** When the `Stop` hook keeps a Codex lane going because a new message arrived, it asks the lane
+  to end by repeating its final report, so `codex exec -o` still records the report.
+
+## Cursor CLI lanes
+
+Launch a Cursor CLI lane with `lanemsg run <lane> -- agent ...`. `run` sets `LANEMSG_ENGINE=cursor` when `agent`
+resolves to the `cursor-agent` binary. The hooks come from `~/.cursor/hooks.json` (`lanemsg install-hooks
+--cursor`), not from the launch command. They do nothing in a process that is not a lane, so the Cursor IDE and
+other `agent` sessions keep working.
+
+```bash
+lanemsg run <lane> -- agent -p -f --sandbox disabled --trust --workspace <project> "$(cat brief.md)"
+```
+
+`--sandbox disabled` lets the lane write its mailbox. `ask --wait` blocks in the running session, as it does for
+a Devin lane. `sessionStart` may not inject context; the next `beforeSubmitPrompt` or `postToolUse` injects the
+lane's identity and open messages as `additional_context`. `stop` submits a `followup_message` while a new
+message is undelivered or a question is still unanswered, and it stays quiet when the turn was aborted or
+failed. A subagent's hook events do not take the lane's messages. Install the hooks before the first launch;
+`run` warns and launches anyway when they are missing.
+
+## Claude Code lanes
+
+Launch a Claude Code lane — or a LiteLLM wrapper that drives `claude` (`gemini-agent`, `argon-agent`, `nv_agent.sh`) — with `lanemsg run`:
+
+```bash
+lanemsg install-hooks --claude           # once; merges no-op-outside-lane hooks into ~/.claude/settings.json
+lanemsg run <lane> -- claude -p --permission-mode bypassPermissions "$(cat brief.md)"
+lanemsg run <lane> -- gemini-agent --model gemini-4-neon --effort high -C <dir> -f brief.md
+lanemsg run <lane> -- /home/jjyeung/agent_project/agent/scripts/nv_agent.sh --model astra -C <dir> -f brief.md
+```
+
+- **Hooks.** `lanemsg install-hooks --claude` merges `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `PostCompact`, `Stop`, and `StopFailure` into `~/.claude/settings.json` (or `<project>/.claude/settings.json`; example: [`examples/claude-hooks.json`](examples/claude-hooks.json)), keeping all other settings and hooks intact. Outside a lane, each hook exits `0` immediately with no output. Note: `--bare` disables settings hooks in Claude Code.
+- **Wrapper deduplication.** `gemini_agent.sh` and `nv_agent.sh` load the identical commands via `gemini_lanemsg_hooks.json`, which Claude Code deduplicates so each hook runs once.
+- **Subagent isolation & compaction.** Claude Code subagents (`Agent` tool) carry `agent_id` in hook payloads and are skipped so they never claim the main lane's mail or block its `Stop`. Compaction (`PostCompact` / `SessionStart` with `source="compact"`) re-injects lane identity and still-open messages; `StopFailure` flushes held notes without blocking.
+- **Final report & waiting.** Like Codex, when `Stop` keeps a Claude lane running for late mail, it asks the lane to repeat its final report so `-p` stdout / `result.md` stays complete. `ask --wait` works in-session (pass `--timeout` within Claude's Bash tool timeout if needed).
+
+## AGY lanes and orchestrators
+
+Same-host `agy` ↔ `agy` communication should use AGY's native `invoke_subagent`/`send_message` or `swarm`; use
+`lanemsg` for cross-harness (e.g. `agy` ↔ Devin/Claude) or cross-node `agy` lanes.
+
+- **Worker hooks.** `lanemsg install-hooks --agy` merges the `lanemsg` hook entry into
+  `~/.gemini/config/hooks.json` (or `<project>/.agents/hooks.json`; example:
+  [`examples/agy-hooks.json`](examples/agy-hooks.json)). Outside a lane, the hooks exit `0` printing `{}` (or
+  `{"decision": "stop"}` on `Stop`). Inside a lane (`LANEMSG_ENGINE=agy`), `SessionStart` and
+  `PreInvocation` inject identity and new messages once per LLM step via `injectSteps.systemMessage`, keyed on
+  `conversationId` so AGY subagents never claim the lane's mail; `Stop` returns `{"decision": "continue"}` when
+  mail or an unanswered `ask` remains (skipping on `ERROR`/`USER_CANCELED`/budget terminations).
+- **Orchestrator relay.** Under `agy` (`ANTIGRAVITY_CONVERSATION_ID`), `register`, `run`, `adopt`, `send`, and
+  `ask` start a local `0600` Unix-socket relay on demand that holds `ANTIGRAVITY_LS_ADDRESS` and
+  `ANTIGRAVITY_CSRF_TOKEN` in memory only and delivers lane pushes via `agentapi send-message`.
 
 Files named `ORCHESTRATOR_NOTE_*.md` dropped into a lane directory are imported as notes; acknowledging one
 appends `ACK <file name>` to the lane's `HEARTBEAT.md`. Together with the `TO_ORCHESTRATOR_*.md` copies, this
@@ -206,6 +287,9 @@ lets tools that watch files take part.
 | `LANEMSG_RUNS_ROOT` | `/data2/jjyeung/lanemsg/lanes` | Where relative lane names go; lane keys are lane directories relative to it, or absolute paths for lanes outside it |
 | `LANEMSG_CLAUDE_SESSIONS` | `~/.claude/sessions` | Where Claude Code writes its session files |
 | `CODEX_HOME` | `~/.codex` | Where Codex keeps the app-server daemon's control socket |
+| `LANEMSG_COALESCE_S` | `15` | Seconds orchestrator-host pushes coalesce across lanes; `0` disables coalescing (urgent `ask --wait` flushes immediately) |
+| `LANEMSG_COALESCE_DIR` | `/tmp/lanemsg-coalesce-<uid>` | Directory holding orchestrator-host cross-lane coalesce buckets |
+| `LANEMSG_AGY_RELAY_DIR` | `/tmp/agy-lanemsg-<uid>` | Directory holding per-session `0600` Unix sockets for `agy` orchestrator relays |
 | `LANEMSG_NOTE_HOLD_S` | `1800` | How long a lane's routine note may wait for the lane's next message; `0` sends every note at once |
 | `LANEMSG_WAIT_S` | `1800` | How long `lanemsg ask --wait` blocks before it gives up (`--timeout` overrides it) |
 | `LANEMSG_DIR`, `LANEMSG_ATTEMPT`, `LANEMSG_HOOK`, `LANEMSG_PYTHON`, `LANEMSG_ENGINE` | unset | Lane identity, set by `lanemsg run` or another launcher; the hooks fall back to `/data2/jjyeung/envs/miniforge3/bin/python` |
